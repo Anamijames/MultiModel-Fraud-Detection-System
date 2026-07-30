@@ -36,10 +36,10 @@ The Streamlit app in `app.py` provides:
 
 ## Requirements
 
-There is no `requirements.txt` in the repository, so install the needed packages manually:
+Install the project dependencies from `requirements.txt`:
 
 ```bash
-pip install streamlit pandas numpy matplotlib scikit-learn imbalanced-learn xgboost lightgbm optuna seaborn psutil
+pip install -r requirements.txt
 ```
 
 If you want to work with the notebook, also make sure Jupyter is installed:
@@ -60,7 +60,7 @@ python -m venv .venv
 ### 2. Install dependencies
 
 ```bash
-pip install streamlit pandas numpy matplotlib scikit-learn imbalanced-learn xgboost lightgbm optuna seaborn psutil
+pip install -r requirements.txt
 ```
 
 ### 3. Launch the Streamlit app
