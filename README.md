@@ -1,88 +1,48 @@
 # Fraud Detection System
 
-This repository contains a fraud-detection workflow built around the IEEE-CIS / Vesta e-commerce fraud dataset. It includes a model-training notebook, a Streamlit app for live prediction, the raw CSV inputs, and the saved model artifacts needed to run inference.
+Fraud detection on the IEEE-CIS / Vesta e-commerce dataset: a leakage-free training notebook, a shared feature module, and a Streamlit app. Docker + FastAPI can reuse the same module and model bundle.
 
-## Project Overview
+## Files
 
-The training pipeline uses a hybrid machine-learning approach:
+| File | Purpose |
+|---|---|
+| `Fraud-Detection.ipynb` | End-to-end training, tuning, evaluation; writes `artifacts/fraud_bundle.joblib` |
+| `fraud_features.py` | Data loading, feature engineering (`FeatureBuilder`) and scoring helpers - used by notebook, app and the future API |
+| `app.py` | Streamlit app (introduction, model performance, live scoring) |
+| `artifacts/fraud_bundle.joblib` | Created by the notebook: feature builder + LightGBM + XGBoost + thresholds + test metrics |
+| `transaction.csv`, `identity.csv` | Raw Kaggle data (needed only for training; keep them in Git LFS or out of git) |
+| `requirements.txt` | Pinned, tested package versions |
 
-- Missing values are filled with `-999`.
-- Categorical features are label-encoded.
-- Features are scaled with `StandardScaler`.
-- `KMeans` is used as an additional engineered feature.
-- Class imbalance is handled with `SMOTE`.
-- Multiple models are trained and compared, including Logistic Regression, Decision Tree, Random Forest, Optuna-tuned XGBoost, and LightGBM.
+## How the pipeline works
 
-The notebook evaluates models with F1 score, ROC-AUC, confusion matrix, and classification report, then saves the inference artifacts used by the app.
+1. **Time-based split** by `TransactionDT`: 70 % train / 15 % validation / 15 % test.
+2. **Features** (about 32, all obtainable at payment time): raw card / address / counter / timing fields, e-mail and device categories, plus `amt_log`, `amt_cents`, `hour`, `email_match` and training-set frequency features. Missing values stay `NaN`; categoricals use fixed category lists. Everything is fit on the training split only.
+3. **Models**: Logistic Regression and Random Forest baselines, plus **LightGBM** and **XGBoost** tuned with Optuna (objective: PR-AUC on validation, early stopping). Imbalance is handled with `scale_pos_weight` (tuned) and a tuned decision threshold - no SMOTE.
+4. **Thresholds** are chosen on validation: *max-F1* and *recall >= 80 %* operating points. Test metrics are reported for both.
+5. **KMeans check**: the notebook tests whether a KMeans cluster feature helps and reports the difference; it is not used unless it clearly improves PR-AUC.
+6. **One bundle** is saved and round-trip tested (reloaded scores must equal in-memory scores).
 
-## Files In This Folder
-
-- `app.py` - Streamlit web app for live fraud prediction.
-- `Fraud-Detection.ipynb` - End-to-end training and evaluation notebook.
-- `transaction.csv` - Main transaction dataset.
-- `identity.csv` - Identity metadata joined with the transaction data.
-- `xgb_model.pkl` - Saved XGBoost model used by the app.
-- `lgbm_model.pkl` - Saved LightGBM model used by the app.
-- `scaler.pkl` - Saved scaler used during preprocessing.
-- `kmeans.pkl` - Saved KMeans clustering model used as a hybrid feature.
-
-## What The App Does
-
-The Streamlit app in `app.py` provides:
-
-- An introduction page describing the fraud-detection problem, dataset, and pipeline.
-- A live prediction demo where users enter transaction details and select either the XGBoost or LightGBM model.
-- A probability-based risk view with fraud probability, confidence, and a visual risk meter.
-
-## Requirements
-
-Install the project dependencies from `requirements.txt`:
-
-```bash
-pip install -r requirements.txt
-```
-
-If you want to work with the notebook, also make sure Jupyter is installed:
-
-```bash
-pip install notebook ipykernel
-```
-
-## How To Run
-
-### 1. Set up a virtual environment
+## Run
 
 ```bash
 python -m venv .venv
-.venv\\Scripts\\activate
-```
-
-### 2. Install dependencies
-
-```bash
+.venv\Scripts\activate          # Windows   (Linux/macOS: source .venv/bin/activate)
 pip install -r requirements.txt
-```
 
-### 3. Launch the Streamlit app
+# 1) train (put transaction.csv and identity.csv in this folder first)
+jupyter notebook Fraud-Detection.ipynb      # Run All
 
-```bash
+# 2) app
 streamlit run app.py
 ```
 
-The app expects `xgb_model.pkl`, `lgbm_model.pkl`, `scaler.pkl`, and `kmeans.pkl` to be in the same folder as `app.py`.
+Notebook settings can be overridden with environment variables: `DATA_DIR`, `ARTIFACT_DIR`, `N_TRIALS` (Optuna trials per model, default 20), `SAMPLE_ROWS` (use only the first N rows for a quick run).
 
-### 4. Open the notebook
+> `transaction.csv` is stored with Git LFS. If it is a ~130-byte text file starting with `version https://git-lfs...`, run `git lfs pull` (or download the Kaggle file) before training.
 
-Run `Fraud-Detection.ipynb` in Jupyter or VS Code to inspect the full training pipeline, reproduce the model comparisons, and regenerate the saved artifacts if needed.
+## Notes
 
-## Data Notes
-
-- The dataset is highly imbalanced, with fraud representing a small fraction of transactions.
-- `transaction.csv` is large, so some editors may not preview it fully.
-- The app is designed for interactive demonstration, not for production risk scoring without further validation and monitoring.
-
-## Troubleshooting
-
-- If the app shows missing model-file errors, confirm the `.pkl` files are in the project root.
-- If package import errors appear, verify the virtual environment is activated and all dependencies are installed.
-- If the notebook fails on memory-heavy operations, reduce the dataset size for local experimentation or run it in an environment with more RAM.
+* The app is a demo, not a production risk engine. The score ranks risk; it is not a calibrated probability.
+* Vesta anonymises many fields (card*, addr*, C*, D*, dist1), so the labels in the app are approximate.
+* Pickled models depend on library versions: keep `requirements.txt` pinned (the bundle records the versions it was trained with).
+* Retrain with `Run All` after changing `fraud_features.py`; the app and any API must use the same module and bundle.

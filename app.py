@@ -1,316 +1,297 @@
 """
-Fraud Detection Web App — Streamlit Deployment
-Matches the Fraud-Detection.ipynb pipeline exactly:
-  - Models: XGBoost (Optuna-tuned), LightGBM, Random Forest, Decision Tree, Logistic Regression
-  - Preprocessing: fillna(-999), label-encode categoricals, StandardScaler
-  - Hybrid: KMeans cluster feature
-  - Evaluation: F1 Score, ROC-AUC, Confusion Matrix, model comparison bar chart
+Fraud Detection System - Streamlit app
+======================================
+Loads the single bundle written by Fraud-Detection.ipynb (artifacts/fraud_bundle.joblib)
+and scores transactions with exactly the same feature code used in training
+(fraud_features.py), so there is no train / serve mismatch.
+
+Run:  streamlit run app.py
 """
 
-import streamlit as st
-import pandas as pd
-import numpy as np
-import pickle
-import matplotlib.pyplot as plt
-import warnings
-warnings.filterwarnings("ignore")
+from __future__ import annotations
 
-# ─────────────────────────────────────────────
-# Page config
-# ─────────────────────────────────────────────
-st.set_page_config(
-    page_title="Fraud Detection System",
-    page_icon="🔍",
-    layout="wide"
-)
+import os
+import sys
+import warnings
+from pathlib import Path
+
+import joblib
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+APP_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(APP_DIR))
+import fraud_features as ff  # noqa: E402  (must be importable to unpickle the bundle)
+
+warnings.filterwarnings("ignore", message=".*eval_set.*")
+
+BUNDLE_PATH = Path(os.environ.get("FRAUD_BUNDLE_PATH", APP_DIR / "artifacts" / "fraud_bundle.joblib"))
+
+st.set_page_config(page_title="Fraud Detection System", page_icon="🔍", layout="wide")
+
+
+# --------------------------------------------------------------------------- #
+# Model loading
+# --------------------------------------------------------------------------- #
+@st.cache_resource(show_spinner="Loading model...")
+def load_bundle(path: str):
+    """Return (bundle, error_message). Never raises, so the intro page always renders."""
+    try:
+        return joblib.load(path), None
+    except FileNotFoundError:
+        return None, f"Model file not found: {path}"
+    except Exception as exc:  # corrupt file, version mismatch, ...
+        return None, f"Could not load the model file ({type(exc).__name__}: {exc})"
+
+
+bundle, load_error = load_bundle(str(BUNDLE_PATH))
 
 st.title("🔍 Fraud Detection System")
-st.markdown("**Dataset:** Vesta Real-World E-Commerce Transactions (Kaggle)")
+st.markdown("**Dataset:** IEEE-CIS Fraud Detection - Vesta real-world e-commerce transactions (Kaggle)")
 st.markdown("---")
 
-# ─────────────────────────────────────────────
-# Sidebar navigation
-# ─────────────────────────────────────────────
-page = st.sidebar.radio(
-    "Navigation",
-    ["🏠 Introduction", "🎯 Live Prediction Demo"]
-)
-
-# ─────────────────────────────────────────────
-# Helper: load saved models if they exist
-# ─────────────────────────────────────────────
-@st.cache_resource
-def load_saved_models():
-    models = {}
-    files = {
-        "XGBoost (Optuna)": "xgb_model.pkl",
-        "LightGBM": "lgbm_model.pkl"
-    }
-    scaler, kmeans = None, None
-    try:
-        with open("scaler.pkl", "rb") as scaler_file:
-            scaler = pickle.load(scaler_file)
-        with open("kmeans.pkl", "rb") as kmeans_file:
-            kmeans = pickle.load(kmeans_file)
-        for name, f in files.items():
-            with open(f, "rb") as model_file:
-                models[name] = pickle.load(model_file)
-        return models, scaler, kmeans, True
-    except (FileNotFoundError, pickle.UnpicklingError, OSError) as exc:
-        st.error(f"Error loading saved model files: {exc}")
-        return models, scaler, kmeans, False
-saved_models, saved_scaler, saved_kmeans, pkl_found = load_saved_models()
-
-DEFAULT_FEATURE_COLUMNS = [
-    "TransactionAmt", "card1", "card2", "card3", "card4", "card5", "card6",
-    "addr1", "addr2", "dist1", "C1", "C2", "D1", "P_emaildomain",
-    "ProductCD", "V258", "V308", "C6", "C11", "C13", "C14"
-]
+page = st.sidebar.radio("Navigation", ["🏠 Introduction", "📊 Model Performance", "🎯 Live Prediction"])
 
 
-def get_feature_columns(scaler):
-    if hasattr(scaler, "feature_names_in_"):
-        return scaler.feature_names_in_.tolist()
-    return DEFAULT_FEATURE_COLUMNS
-
-# ─────────────────────────────────────────────
-# PAGE: Introduction
-# ─────────────────────────────────────────────
-if page == "🏠 Introduction":
-    col1, col2 = st.columns(2)
-    with col1:
-        st.subheader("📌 Problem Statement")
-        st.write("""
-        Financial fraud causes billions of dollars in losses annually.
-        This system uses a **Hybrid Machine Learning approach** to detect
-        fraudulent transactions in real-world e-commerce data.
-        """)
-        st.subheader("🎯 Objectives")
-        st.markdown("""
-        - Train and compare **multiple ML models**
-        - Handle **severe class imbalance** using SMOTE
-        - Use **KMeans clustering** as a hybrid unsupervised feature
-        - Optimize with **Optuna hyperparameter tuning**
-        - Deploy an interactive **prediction demo**
-        """)
-
-    with col2:
-        st.subheader("📂 Dataset Overview")
-        st.markdown("""
-        | Detail | Info |
-        |--------|------|
-        | Source | Kaggle – IEEE-CIS Fraud Detection |
-        | Rows | 590,540 transactions |
-        | Columns | 434 features |
-        | Target | `isFraud` (binary) |
-        | Fraud Rate | ~3.5% (highly imbalanced) |
-        """)
-
-        st.subheader("🤖 Models Used")
-        st.markdown("""
-        1. Logistic Regression
-        2. Decision Tree
-        3. Random Forest
-        4. XGBoost *(Optuna-tuned)*
-        5. LightGBM
-        """)
-
-    st.subheader("🔄 Pipeline Overview")
-    steps = ["Data Collection", "Data Cleaning", "Preprocessing",
-             "Feature Engineering (KMeans)", "SMOTE", "Model Training",
-             "Evaluation", "Deployment"]
-    cols = st.columns(len(steps))
-    for i, (col, step) in enumerate(zip(cols, steps)):
-        col.metric(f"Step {i+1}", step)
-
-# ─────────────────────────────────────────────
-# PAGE: Live Prediction Demo
-# ─────────────────────────────────────────────
-elif page == "🎯 Live Prediction Demo":
-    st.subheader("🎯 Live Transaction Fraud Prediction")
-
-    # ── Load real saved models ──────────────────────────────────────
-    if not pkl_found:
-        st.error("❌ Saved model files (xgb_model.pkl, lgbm_model.pkl, scaler.pkl, kmeans.pkl) not found. "
-                 "Please place them in the same directory as app.py.")
+def require_bundle() -> None:
+    if bundle is None:
+        st.error(f"❌ {load_error}")
+        st.info("Run **Fraud-Detection.ipynb** first. It creates `artifacts/fraud_bundle.joblib` next to this file.")
         st.stop()
 
-    # Model selector
-    selected_model_name = st.selectbox(
-        "🤖 Select Model",
-        options=list(saved_models.keys()),
-        index=0
+
+# --------------------------------------------------------------------------- #
+# Page: Introduction
+# --------------------------------------------------------------------------- #
+if page == "🏠 Introduction":
+    left, right = st.columns(2)
+    with left:
+        st.subheader("📌 Problem statement")
+        st.write(
+            "Online card fraud costs merchants and banks billions every year. This project predicts whether an "
+            "e-commerce transaction is fraudulent from information that is available at payment time."
+        )
+        st.subheader("🎯 Approach")
+        st.markdown(
+            """
+            - **Time-based split** (train on the past, test on the future) - no leakage
+            - **Gradient-boosted trees** (LightGBM, XGBoost) tuned with **Optuna** on PR-AUC
+            - Class imbalance handled with **class weights + a tuned decision threshold** (no SMOTE)
+            - Missing values stay missing; categoricals use fixed, saved category lists
+            - One shared feature module for training, this app and the future API
+            """
+        )
+    with right:
+        st.subheader("📂 Dataset overview")
+        st.markdown(
+            """
+            | Detail | Info |
+            |--------|------|
+            | Source | Kaggle - IEEE-CIS Fraud Detection |
+            | Rows | 590,540 transactions |
+            | Raw columns | 434 (393 transaction + 41 identity) |
+            | Target | `isFraud` (binary) |
+            | Fraud rate | about 3.5 % (highly imbalanced) |
+            """
+        )
+        st.subheader("🤖 Models compared")
+        st.markdown("1. Logistic Regression  \n2. Random Forest  \n3. LightGBM *(Optuna-tuned)*  \n4. XGBoost *(Optuna-tuned)*")
+
+    st.subheader("🔄 Pipeline")
+    st.markdown(
+        "1. Load data → 2. Time-ordered train / validation / test split → 3. Feature engineering (fit on train only) → "
+        "4. Baselines → 5. Optuna tuning with early stopping → 6. Threshold selection on validation → "
+        "7. Final evaluation on the untouched test set → 8. Save one bundle → 9. Serve (Streamlit now, FastAPI next)"
     )
-    demo_model  = saved_models[selected_model_name]
-    demo_scaler = saved_scaler
-    demo_kmeans = saved_kmeans
+    if bundle is not None:
+        meta = bundle["meta"]
+        st.caption(
+            f"Loaded model bundle: {len(meta['feature_names'])} features · trained on {meta['n_train']:,} transactions · "
+            f"train fraud rate {100 * meta['fraud_rate_train']:.2f} %"
+        )
+    else:
+        st.warning(f"{load_error} - run the notebook to create it. The other pages need it.")
 
-    st.success(f"✅ Using **{selected_model_name}** — trained on real IEEE-CIS Vesta dataset")
+# --------------------------------------------------------------------------- #
+# Page: Model performance
+# --------------------------------------------------------------------------- #
+elif page == "📊 Model Performance":
+    require_bundle()
+    st.subheader("📊 Test-set performance")
+    meta = bundle["meta"]
+    st.caption(
+        f"Evaluated on the most recent {meta['n_test']:,} transactions (never used for training, tuning or threshold "
+        "selection). Thresholds were chosen on the validation split."
+    )
 
-    # Feature columns the scaler was trained on
-    feature_cols = get_feature_columns(demo_scaler)
+    metrics = pd.DataFrame(bundle["metrics"])
+    points = list(metrics["Operating point"].unique())
+    point = st.radio("Operating point", points, horizontal=True,
+                     help="max-F1 balances precision and recall; the recall target catches more fraud but flags more legitimate transactions.")
+    view = metrics[metrics["Operating point"] == point].sort_values("PR-AUC", ascending=False)
+    shown = view[["Model", "Threshold", "ROC-AUC", "PR-AUC", "F1", "Precision", "Recall", "TP", "FP", "FN", "TN"]]
+    st.dataframe(
+        shown,
+        column_config={
+            c: st.column_config.NumberColumn(format="%.4f")
+            for c in ["Threshold", "ROC-AUC", "PR-AUC", "F1", "Precision", "Recall"]
+        },
+        hide_index=True,
+        width="stretch",
+        alt="Test-set fraud detection model performance metrics",
+    )
 
-    st.markdown("Fill in the transaction details below and click **Predict** to get an instant fraud verdict.")
+    fig, ax = plt.subplots(figsize=(9, 4))
+    view.set_index("Model")[["F1", "Precision", "Recall", "ROC-AUC"]].plot.bar(ax=ax, rot=15)
+    ax.set_ylim(0, 1)
+    ax.set_title(f"Test metrics ({point})")
+    ax.grid(axis="y", alpha=0.3)
+    plt.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+
+    st.markdown(
+        "**How to read this:** ROC-AUC and PR-AUC measure how well the model *ranks* fraud above legitimate transactions "
+        "(independent of the threshold). F1, precision and recall depend on the threshold: lowering it raises recall and "
+        "lowers precision."
+    )
+
+# --------------------------------------------------------------------------- #
+# Page: Live prediction
+# --------------------------------------------------------------------------- #
+else:
+    require_bundle()
+    builder = bundle["builder"]
+    st.subheader("🎯 Live transaction scoring")
+
+    top_l, top_r = st.columns(2)
+    model_name = top_l.selectbox("🤖 Model", list(bundle["models"].keys()))
+    thr_choices = {
+        "Balanced (max F1)": "f1",
+        f"High recall (≥ {bundle['target_recall']:.0%} of fraud caught)": "recall",
+    }
+    thr_label = top_r.radio("Decision threshold", list(thr_choices), horizontal=True)
+    threshold = float(bundle["thresholds"][model_name][thr_choices[thr_label]])
+    st.caption(
+        f"Threshold for {model_name}: **{threshold:.4f}**. Fields left empty are treated as *unknown*, "
+        "exactly as missing values are in the training data."
+    )
     st.markdown("---")
 
-    col1, col2, col3 = st.columns(3)
+    def level_select(label: str, col: str, default: str | None, key: str, upper: bool = False):
+        options = [None] + list(builder.cat_levels_[col]) + [ff.OTHER_LEVEL]
+        idx = options.index(default) if default in options else 0
 
-    with col1:
-        st.markdown("##### 💳 Transaction Info")
-        trans_amt  = st.number_input("Transaction Amount (USD)", min_value=0.0,
-                                      max_value=50000.0, value=150.0, step=10.0)
-        product_cd = st.selectbox("Product Code",
-                                   options=[0, 1, 2, 3, 4],
-                                   format_func=lambda x: ["W — Wallet", "H — Home",
-                                                           "C — Card", "S — Service",
-                                                           "R — Retail"][x])
-        dist1      = st.number_input("Distance from billing address (dist1)",
-                                      min_value=0.0, max_value=10000.0, value=50.0, step=1.0)
-        d1         = st.number_input("Days since card account opened (D1)",
-                                      min_value=0.0, max_value=640.0, value=100.0, step=1.0)
+        def fmt(v):
+            if v is None:
+                return "Unknown / not provided"
+            return v.upper() if upper else v
 
-    with col2:
-        st.markdown("##### 🏦 Card Details")
-        card1 = st.number_input("Card Issuer ID (card1)", min_value=1000,
-                                 max_value=18000, value=9000, step=100)
-        card2 = st.number_input("Card Number Group (card2)", min_value=100.0,
-                                 max_value=600.0, value=320.0, step=10.0)
-        card3 = st.selectbox("Card Country Code (card3)",
-                              options=[111.0, 150.0, 185.0],
-                              index=1)
-        card4 = st.selectbox("Card Network",
-                              options=[0, 1, 2, 3],
-                              format_func=lambda x: ["Discover", "Mastercard",
-                                                      "Visa", "American Express"][x])
-        card5 = st.number_input("Card Product Code (card5)", min_value=100.0,
-                                 max_value=230.0, value=142.0, step=1.0)
-        card6 = st.selectbox("Card Type",
-                              options=[0, 1],
-                              format_func=lambda x: ["Credit", "Debit"][x])
+        return st.selectbox(label, options, index=idx, format_func=fmt, key=key)
 
-    with col3:
-        st.markdown("##### 📍 Address & Behaviour")
-        addr1       = st.number_input("Billing ZIP (addr1)", min_value=0.0,
-                                       max_value=500.0, value=299.0, step=1.0)
-        addr2       = st.number_input("Billing Country (addr2)", min_value=0.0,
-                                       max_value=100.0, value=87.0, step=1.0)
-        p_email     = st.selectbox("Purchaser Email Domain",
-                                    options=[0, 1, 2, 3, 4],
-                                    format_func=lambda x: ["gmail.com", "yahoo.com",
-                                                            "hotmail.com", "outlook.com",
-                                                            "other"][x])
-        c1          = st.slider("How many cards linked to billing address? (C1)", 0, 3000, 1)
-        c2          = st.slider("How many addresses linked to card? (C2)",        0, 3000, 1)
+    def optional_number(label: str, default: float | None, key: str, help_text: str | None = None):
+        return st.number_input(label, min_value=0.0, value=default, step=1.0, placeholder="Unknown",
+                               help=help_text, key=key)
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown("##### 💳 Transaction")
+        amount = st.number_input("Transaction amount (USD)", min_value=0.0, value=120.0, step=10.0, key="amt")
+        hour = st.slider("Hour of day (0-23)", 0, 23, 14, key="hour")
+        product = level_select("Product code (ProductCD)", "ProductCD", "w", "product", upper=True)
+        device = level_select("Device type", "DeviceType", None, "device")
+        dist1 = optional_number("Distance (dist1)", None, "dist1", "Anonymised distance field.")
+    with c2:
+        st.markdown("##### 🏦 Card")
+        card1 = st.number_input("card1 (card identifier)", min_value=0, value=9500, step=1, key="card1")
+        card2 = optional_number("card2", 321.0, "card2")
+        card3 = optional_number("card3", 150.0, "card3")
+        card4 = level_select("Card network (card4)", "card4", "visa", "card4")
+        card5 = optional_number("card5", 226.0, "card5")
+        card6 = level_select("Card type (card6)", "card6", "debit", "card6")
+    with c3:
+        st.markdown("##### 📍 Address & e-mail")
+        addr1 = optional_number("Billing region (addr1)", 299.0, "addr1")
+        addr2 = optional_number("Billing country code (addr2)", 87.0, "addr2")
+        p_email = level_select("Purchaser e-mail domain", "P_emaildomain", "gmail.com", "pemail")
+        r_email = level_select("Recipient e-mail domain", "R_emaildomain", None, "remail")
+
+    with st.expander("Counters (C) and timing (D) features - Vesta anonymises these", expanded=False):
+        ec1, ec2 = st.columns(2)
+        with ec1:
+            st.caption("C features are counts (for example how many addresses or cards are linked to the payment).")
+            cvals = {f"C{i}": st.number_input(f"C{i}", min_value=0, value=1, step=1, key=f"C{i}")
+                     for i in (1, 2, 6, 11, 13, 14)}
+        with ec2:
+            st.caption("D features are time deltas in days (for example since a previous transaction). Leave empty if unknown.")
+            dvals = {f"D{i}": optional_number(f"D{i}", 10.0 if i == 1 else None, f"D{i}") for i in (1, 4, 10, 15)}
 
     st.markdown("---")
-    predict_btn = st.button("🔍  Predict This Transaction", type="primary", width='stretch')
-
-    if predict_btn:
-        # Build input row: all features default to -999 (same as notebook fillna(-999))
-        input_dict = {feature: -999.0 for feature in feature_cols}
-
-        # Overwrite with user-supplied values
-        user_values = {
-            "TransactionAmt": float(trans_amt),
-            "ProductCD":      int(product_cd),
-            "card1":          float(card1),
-            "card2":          float(card2),
-            "card3":          float(card3),
-            "card4":          int(card4),
-            "card5":          float(card5),
-            "card6":          int(card6),
-            "addr1":          float(addr1),
-            "addr2":          float(addr2),
-            "dist1":          float(dist1),
-            "C1":             float(c1),
-            "C2":             float(c2),
-            "D1":             float(d1),
-            "P_emaildomain":  int(p_email),
+    if st.button("🔍 Score this transaction", type="primary", width="stretch"):
+        row = {
+            "TransactionAmt": amount, "hour": hour, "ProductCD": product, "DeviceType": device, "dist1": dist1,
+            "card1": card1, "card2": card2, "card3": card3, "card4": card4, "card5": card5, "card6": card6,
+            "addr1": addr1, "addr2": addr2, "P_emaildomain": p_email, "R_emaildomain": r_email,
+            **cvals, **dvals,
         }
-        for key, value in user_values.items():
-            if key in input_dict:
-                input_dict[key] = value
+        row = {k: (np.nan if v is None else v) for k, v in row.items()}
+        raw_df = pd.DataFrame([row])
 
-        input_df = pd.DataFrame([input_dict], columns=feature_cols)
-        input_sc = demo_scaler.transform(input_df)
-        cluster = demo_kmeans.predict(input_sc)
-        input_hybrid = np.hstack([input_sc, cluster.reshape(-1, 1)])
+        try:
+            score = float(ff.score_dataframe(bundle, raw_df, model_name)[0])
+        except Exception as exc:
+            st.error(f"Scoring failed: {type(exc).__name__}: {exc}")
+            st.stop()
 
-        prob = float(demo_model.predict_proba(input_hybrid)[0][1])
-        pred = int(prob >= 0.5)
+        flagged = score >= threshold
+        risk = ff.risk_level(score, threshold)
+        risk_color = {"LOW": "green", "MEDIUM": "orange", "HIGH": "red"}[risk]
+        risk_icon = {"LOW": "🟢", "MEDIUM": "🟡", "HIGH": "🔴"}[risk]
 
-        st.markdown("---")
-        st.subheader("🧾 Prediction Result")
-
+        st.subheader("🧾 Result")
         res_col, gauge_col = st.columns([1, 2])
-
         with res_col:
-            if pred == 1:
-                st.error("### 🚨 FRAUDULENT TRANSACTION")
-                st.markdown("This transaction has been flagged as **high risk**.")
+            if flagged:
+                st.error("### 🚨 Flagged as likely FRAUD")
+                st.markdown("The score is at or above the decision threshold - review this transaction.")
             else:
-                st.success("### ✅ LEGITIMATE TRANSACTION")
-                st.markdown("This transaction appears to be **safe**.")
-
-            st.metric("Fraud Probability", f"{prob*100:.2f}%")
-            st.metric("Confidence (Safe)", f"{(1-prob)*100:.2f}%")
-
-            if prob < 0.3:
-                risk_label, risk_color = "🟢 LOW RISK", "green"
-            elif prob < 0.6:
-                risk_label, risk_color = "🟡 MEDIUM RISK", "orange"
-            else:
-                risk_label, risk_color = "🔴 HIGH RISK", "red"
+                st.success("### ✅ Looks LEGITIMATE")
+                st.markdown("The score is below the decision threshold.")
+            st.metric("Fraud score", f"{score:.4f}")
+            st.metric("Decision threshold", f"{threshold:.4f}")
             st.markdown(
-                f"**Risk Level:** <span style='color:{risk_color}; font-size:18px'>{risk_label}</span>",
+                f"**Risk level:** <span style='color:{risk_color}; font-size:18px'>{risk_icon} {risk}</span>",
                 unsafe_allow_html=True,
             )
+            st.caption("The score ranks risk; it is not a calibrated probability. Risk level compares it with the threshold.")
 
         with gauge_col:
-            fig, ax = plt.subplots(figsize=(6, 2.5))
-            ax.barh(["Risk Meter"], [1 - prob], color="#2ecc71", label="Safe")
-            ax.barh(["Risk Meter"], [prob], left=[1 - prob], color="#e74c3c", label="Fraud Risk")
-            ax.set_xlim(0, 1)
-            ax.axvline(0.5, color="black", linestyle="--", linewidth=1.2, label="Threshold (0.5)")
-            ax.set_title(f"Fraud Probability: {prob*100:.1f}%", fontsize=13, fontweight="bold")
-            ax.set_xlabel("Probability")
-            ax.legend(loc="lower right", fontsize=9)
-            ax.text(
-                prob / 2 + (1 - prob),
-                0,
-                f"{prob*100:.1f}%",
-                ha="center",
-                va="center",
-                color="white",
-                fontweight="bold",
-                fontsize=11,
-            )
+            xmax = float(min(1.0, max(threshold * 2.0, score * 1.15, 0.05)))
+            fig, ax = plt.subplots(figsize=(6, 2.2))
+            ax.barh(["Fraud score"], [score], color="#e74c3c" if flagged else "#2ecc71")
+            ax.axvline(threshold, color="black", linestyle="--", linewidth=1.3, label=f"Threshold ({threshold:.3f})")
+            ax.axvline(0.5 * threshold, color="gray", linestyle=":", linewidth=1.1, label="Medium-risk zone starts")
+            ax.set_xlim(0, xmax)
+            ax.set_xlabel("Model score")
+            ax.set_title(f"Fraud score: {score:.4f}", fontsize=13, fontweight="bold")
+            ax.legend(loc="lower right", fontsize=8)
             plt.tight_layout()
             st.pyplot(fig)
-            plt.close()
+            plt.close(fig)
 
-            st.markdown("**📋 Input Summary**")
+            st.markdown("**📋 Input summary**")
             summary = pd.DataFrame({
-                "Field": ["Amount", "Product", "Card Network", "Card Type",
-                           "Email Domain", "C1", "C2", "D1", "dist1"],
-                "Value": [f"${trans_amt:.2f}",
-                           ["W", "H", "C", "S", "R"][product_cd],
-                           ["Discover", "Mastercard", "Visa", "Amex"][card4],
-                           ["Credit", "Debit"][card6],
-                           ["gmail", "yahoo", "hotmail", "outlook", "other"][p_email],
-                           c1, c2, d1, dist1],
+                "Field": list(row.keys()),
+                "Value": ["-" if pd.isna(v) else str(v) for v in row.values()],
             })
-            # Ensure all values are strings so Arrow serialization doesn't fail
-            summary["Value"] = summary["Value"].astype(str)
-            st.dataframe(summary, hide_index=True, width='stretch')
+            st.dataframe(summary, hide_index=True, width="stretch")
 
-# ─────────────────────────────────────────────
-# Footer
-# ─────────────────────────────────────────────
 st.markdown("---")
 st.markdown(
     "<div style='text-align:center; color:gray; font-size:12px'>"
-    "Fraud Detection System · Hybrid ML Approach · IEEE-CIS Vesta Dataset"
+    "Fraud Detection System · LightGBM / XGBoost · IEEE-CIS Vesta dataset · demo only, not for production risk decisions"
     "</div>",
-    unsafe_allow_html=True
+    unsafe_allow_html=True,
 )
