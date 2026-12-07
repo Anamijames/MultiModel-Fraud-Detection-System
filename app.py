@@ -5,6 +5,12 @@ Loads the single bundle written by Fraud-Detection.ipynb (artifacts/fraud_bundle
 and scores transactions with exactly the same feature code used in training
 (fraud_features.py), so there is no train / serve mismatch.
 
+Pages
+  * Introduction
+  * Model Performance  - test metrics, feature-set ablation, top features
+  * Live Prediction    - type a transaction into a form (compact model)
+  * Batch Scoring      - upload a CSV with the original columns (full models / ensemble)
+
 Run:  streamlit run app.py
 """
 
@@ -20,6 +26,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
+from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score
 
 APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))
@@ -39,11 +46,14 @@ st.set_page_config(page_title="Fraud Detection System", page_icon="🔍", layout
 def load_bundle(path: str):
     """Return (bundle, error_message). Never raises, so the intro page always renders."""
     try:
-        return joblib.load(path), None
+        b = joblib.load(path)
     except FileNotFoundError:
         return None, f"Model file not found: {path}"
     except Exception as exc:  # corrupt file, version mismatch, ...
         return None, f"Could not load the model file ({type(exc).__name__}: {exc})"
+    if not isinstance(b, dict) or "scorers" not in b:
+        return None, "This model file comes from an older version of the notebook. Re-run Fraud-Detection.ipynb to create a new one."
+    return b, None
 
 
 bundle, load_error = load_bundle(str(BUNDLE_PATH))
@@ -52,7 +62,7 @@ st.title("🔍 Fraud Detection System")
 st.markdown("**Dataset:** IEEE-CIS Fraud Detection - Vesta real-world e-commerce transactions (Kaggle)")
 st.markdown("---")
 
-page = st.sidebar.radio("Navigation", ["🏠 Introduction", "📊 Model Performance", "🎯 Live Prediction"])
+page = st.sidebar.radio("Navigation", ["🏠 Introduction", "📊 Model Performance", "🎯 Live Prediction", "📁 Batch Scoring"])
 
 
 def require_bundle() -> None:
@@ -60,6 +70,15 @@ def require_bundle() -> None:
         st.error(f"❌ {load_error}")
         st.info("Run **Fraud-Detection.ipynb** first. It creates `artifacts/fraud_bundle.joblib` next to this file.")
         st.stop()
+
+
+def threshold_picker(model_name: str, key: str) -> tuple[float, str]:
+    choices = {
+        "Balanced (max F1)": "f1",
+        f"High recall (≥ {bundle['target_recall']:.0%} of fraud caught)": "recall",
+    }
+    label = st.radio("Decision threshold", list(choices), horizontal=True, key=key)
+    return float(bundle["thresholds"][model_name][choices[label]]), label
 
 
 # --------------------------------------------------------------------------- #
@@ -77,9 +96,10 @@ if page == "🏠 Introduction":
         st.markdown(
             """
             - **Time-based split** (train on the past, test on the future) - no leakage
-            - **Gradient-boosted trees** (LightGBM, XGBoost) tuned with **Optuna** on PR-AUC
+            - **All 434 columns** plus engineered features: time, e-mail / browser / OS parts, frequency counts and
+              **client (card + address) aggregates**
+            - **LightGBM, XGBoost and CatBoost** tuned on PR-AUC, blended into an **ensemble**
             - Class imbalance handled with **class weights + a tuned decision threshold** (no SMOTE)
-            - Missing values stay missing; categoricals use fixed, saved category lists
             - One shared feature module for training, this app and the future API
             """
         )
@@ -96,19 +116,21 @@ if page == "🏠 Introduction":
             | Fraud rate | about 3.5 % (highly imbalanced) |
             """
         )
-        st.subheader("🤖 Models compared")
-        st.markdown("1. Logistic Regression  \n2. Random Forest  \n3. LightGBM *(Optuna-tuned)*  \n4. XGBoost *(Optuna-tuned)*")
+        st.subheader("🤖 Models")
+        st.markdown("1. Logistic Regression and Random Forest (baselines)  \n2. LightGBM  \n3. XGBoost  \n4. CatBoost  \n5. **Ensemble** of the boosted models")
 
     st.subheader("🔄 Pipeline")
     st.markdown(
         "1. Load data → 2. Time-ordered train / validation / test split → 3. Feature engineering (fit on train only) → "
-        "4. Baselines → 5. Optuna tuning with early stopping → 6. Threshold selection on validation → "
-        "7. Final evaluation on the untouched test set → 8. Save one bundle → 9. Serve (Streamlit now, FastAPI next)"
+        "4. Baselines → 5. Feature-set ablation and selection → 6. Optuna tuning → 7. CatBoost and ensemble → "
+        "8. Thresholds chosen on validation → 9. Final evaluation on the untouched test set → 10. One saved bundle → "
+        "11. Serve (Streamlit now, FastAPI next)"
     )
     if bundle is not None:
         meta = bundle["meta"]
         st.caption(
-            f"Loaded model bundle: {len(meta['feature_names'])} features · trained on {meta['n_train']:,} transactions · "
+            f"Loaded model bundle: {meta['n_features_all']} engineered features ({meta['n_features_selected']} used by the full models, "
+            f"{meta['n_features_compact']} by the compact form model) · trained on {meta['n_train']:,} transactions · "
             f"train fraud rate {100 * meta['fraud_rate_train']:.2f} %"
         )
     else:
@@ -119,8 +141,8 @@ if page == "🏠 Introduction":
 # --------------------------------------------------------------------------- #
 elif page == "📊 Model Performance":
     require_bundle()
-    st.subheader("📊 Test-set performance")
     meta = bundle["meta"]
+    st.subheader("📊 Test-set performance")
     st.caption(
         f"Evaluated on the most recent {meta['n_test']:,} transactions (never used for training, tuning or threshold "
         "selection). Thresholds were chosen on the validation split."
@@ -134,17 +156,14 @@ elif page == "📊 Model Performance":
     shown = view[["Model", "Threshold", "ROC-AUC", "PR-AUC", "F1", "Precision", "Recall", "TP", "FP", "FN", "TN"]]
     st.dataframe(
         shown,
-        column_config={
-            c: st.column_config.NumberColumn(format="%.4f")
-            for c in ["Threshold", "ROC-AUC", "PR-AUC", "F1", "Precision", "Recall"]
-        },
+        column_config={c: st.column_config.NumberColumn(format="%.4f")
+                       for c in ["Threshold", "ROC-AUC", "PR-AUC", "F1", "Precision", "Recall"]},
         hide_index=True,
         width="stretch",
-        alt="Test-set fraud detection model performance metrics",
     )
 
-    fig, ax = plt.subplots(figsize=(9, 4))
-    view.set_index("Model")[["F1", "Precision", "Recall", "ROC-AUC"]].plot.bar(ax=ax, rot=15)
+    fig, ax = plt.subplots(figsize=(10, 4))
+    view.set_index("Model")[["F1", "Precision", "Recall", "ROC-AUC"]].plot.bar(ax=ax, rot=20)
     ax.set_ylim(0, 1)
     ax.set_title(f"Test metrics ({point})")
     ax.grid(axis="y", alpha=0.3)
@@ -153,31 +172,48 @@ elif page == "📊 Model Performance":
     plt.close(fig)
 
     st.markdown(
-        "**How to read this:** ROC-AUC and PR-AUC measure how well the model *ranks* fraud above legitimate transactions "
+        "**How to read this:** ROC-AUC and PR-AUC measure how well a model *ranks* fraud above legitimate transactions "
         "(independent of the threshold). F1, precision and recall depend on the threshold: lowering it raises recall and "
-        "lowers precision."
+        "lowers precision. Accuracy is not shown - with 3.5 % fraud, answering \"legit\" every time is 96.5 % accurate."
     )
 
+    left, right = st.columns(2)
+    with left:
+        st.subheader("🧪 What the extra features add")
+        st.caption("Same LightGBM settings, different feature sets (validation PR-AUC decides whether client features are kept).")
+        abl = pd.DataFrame(bundle["ablation"])
+        st.dataframe(
+            abl,
+            column_config={c: st.column_config.NumberColumn(format="%.4f") for c in ["val PR-AUC", "test PR-AUC", "test ROC-AUC"]},
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption("Client (UID) features were " + ("kept." if meta["uid_features_used"] else "dropped (no validation gain)."))
+    with right:
+        st.subheader("⭐ Most important features")
+        imp = pd.Series(bundle["importance"]).sort_values().tail(15)
+        fig, ax = plt.subplots(figsize=(6, 4.5))
+        ax.barh(imp.index, imp.values, color="#4c78a8")
+        ax.set_xlabel("share of total gain")
+        plt.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+
 # --------------------------------------------------------------------------- #
-# Page: Live prediction
+# Page: Live prediction (compact model)
 # --------------------------------------------------------------------------- #
-else:
+elif page == "🎯 Live Prediction":
     require_bundle()
     builder = bundle["builder"]
+    model_name = bundle["demo_model"]
     st.subheader("🎯 Live transaction scoring")
-
-    top_l, top_r = st.columns(2)
-    model_name = top_l.selectbox("🤖 Model", list(bundle["models"].keys()))
-    thr_choices = {
-        "Balanced (max F1)": "f1",
-        f"High recall (≥ {bundle['target_recall']:.0%} of fraud caught)": "recall",
-    }
-    thr_label = top_r.radio("Decision threshold", list(thr_choices), horizontal=True)
-    threshold = float(bundle["thresholds"][model_name][thr_choices[thr_label]])
-    st.caption(
-        f"Threshold for {model_name}: **{threshold:.4f}**. Fields left empty are treated as *unknown*, "
-        "exactly as missing values are in the training data."
+    st.info(
+        f"The form uses the **{model_name}** model, trained only on the {bundle['meta']['n_features_compact']} fields you can type here. "
+        "For the more accurate full models and the ensemble, use **📁 Batch Scoring** with the original CSV columns."
     )
+
+    threshold, thr_label = threshold_picker(model_name, key="thr_live")
+    st.caption(f"Threshold: **{threshold:.4f}**. Fields left empty are treated as *unknown*, exactly as missing values are in the training data.")
     st.markdown("---")
 
     def level_select(label: str, col: str, default: str | None, key: str, upper: bool = False):
@@ -288,10 +324,70 @@ else:
             })
             st.dataframe(summary, hide_index=True, width="stretch")
 
+# --------------------------------------------------------------------------- #
+# Page: Batch scoring (full models)
+# --------------------------------------------------------------------------- #
+else:
+    require_bundle()
+    st.subheader("📁 Batch scoring with the full models")
+    st.markdown(
+        "Upload a CSV with the **original Kaggle columns** (`TransactionAmt`, `ProductCD`, `card1`..., `V1`-`V339`, `id_01`..., "
+        "`TransactionDT`, ...). Missing columns are treated as unknown, but the full models are most accurate when all of them are present. "
+        "The client (UID) features need `TransactionDT`, `D1` and the card / address columns."
+    )
+
+    sample = bundle["sample_rows"]
+    st.download_button("⬇️ Download a sample CSV (500 real test transactions, enriched with fraud cases)",
+                       data=sample.to_csv(index=False).encode("utf-8"), file_name="sample_transactions.csv", mime="text/csv")
+
+    names = list(bundle["scorers"].keys())
+    default_idx = names.index(bundle["default_model"]) if bundle["default_model"] in names else 0
+    model_name = st.selectbox("🤖 Model", names, index=default_idx)
+    threshold, _ = threshold_picker(model_name, key="thr_batch")
+    st.caption(f"Threshold: **{threshold:.4f}**")
+
+    upload = st.file_uploader("CSV file", type=["csv"])
+    if upload is None:
+        st.info("Upload a CSV (or download the sample above and upload it back) to score it.")
+    else:
+        try:
+            raw = pd.read_csv(upload)
+            res = ff.batch_score(bundle, raw, model_name, threshold)
+        except Exception as exc:
+            st.error(f"Could not score this file: {exc}")
+            st.stop()
+
+        n_flag = int(res["flagged"].sum())
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Transactions scored", f"{len(res):,}")
+        m2.metric("Flagged as fraud", f"{n_flag:,}")
+        m3.metric("Flag rate", f"{100 * n_flag / len(res):.2f}%")
+
+        if ff.TARGET in res.columns:
+            y = pd.to_numeric(res[ff.TARGET], errors="coerce")
+            ok = y.notna()
+            if ok.any() and y[ok].nunique() == 2:
+                yt, sc, fl = y[ok].astype(int).to_numpy(), res.loc[ok, "fraud_score"].to_numpy(), res.loc[ok, "flagged"].to_numpy()
+                st.markdown("**Metrics on the uploaded labels (`isFraud`)**")
+                a, b_, c_, d_, e_ = st.columns(5)
+                a.metric("ROC-AUC", f"{roc_auc_score(yt, sc):.4f}")
+                b_.metric("PR-AUC", f"{average_precision_score(yt, sc):.4f}")
+                c_.metric("F1", f"{f1_score(yt, fl, zero_division=0):.4f}")
+                d_.metric("Precision", f"{precision_score(yt, fl, zero_division=0):.4f}")
+                e_.metric("Recall", f"{recall_score(yt, fl, zero_division=0):.4f}")
+                st.caption("If you uploaded the sample file, precision is inflated because it contains far more fraud than real traffic.")
+
+        top = res.sort_values("fraud_score", ascending=False)
+        st.markdown("**Highest-risk transactions**")
+        st.dataframe(top.head(1000), hide_index=True, width="stretch",
+                     column_config={"fraud_score": st.column_config.NumberColumn(format="%.4f")})
+        st.download_button("⬇️ Download all scores (CSV)", data=top.to_csv(index=False).encode("utf-8"),
+                           file_name="fraud_scores.csv", mime="text/csv")
+
 st.markdown("---")
 st.markdown(
     "<div style='text-align:center; color:gray; font-size:12px'>"
-    "Fraud Detection System · LightGBM / XGBoost · IEEE-CIS Vesta dataset · demo only, not for production risk decisions"
+    "Fraud Detection System · LightGBM / XGBoost / CatBoost ensemble · IEEE-CIS Vesta dataset · demo only, not for production risk decisions"
     "</div>",
     unsafe_allow_html=True,
 )
