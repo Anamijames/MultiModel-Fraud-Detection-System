@@ -1,0 +1,6 @@
+# Only needed to re-run the training notebook
+-r requirements.txt
+optuna>=3.6,<5
+matplotlib>=3.8,<4
+seaborn>=0.13,<0.14
+ipykernel
