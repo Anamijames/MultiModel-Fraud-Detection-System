@@ -89,6 +89,10 @@ def load_raw(data_dir: str | Path = ".", nrows: int | None = None) -> pd.DataFra
     i_types = {c: "float32" for c in i_head if c in _FLOAT_COLS}
     trans = pd.read_csv(data_dir / "transaction.csv", nrows=nrows, dtype=t_types)
     ident = pd.read_csv(data_dir / "identity.csv", dtype=i_types).drop_duplicates(subset=ID_COL)
+    dup = ident.duplicated(subset=ID_COL).sum()
+    if dup:
+        print(f"[load_raw] dropped {dup} duplicate identity rows")
+    ident = ident.drop_duplicates(subset=ID_COL)
     return trans.merge(ident, on=ID_COL, how="left")
 
 
@@ -166,9 +170,10 @@ class FeatureBuilder:
 
     def _uid_keys(self, df: pd.DataFrame) -> dict[str, pd.Series]:
         key = None
+        SEP = "\x1f"  # ASCII unit separator, unlikely to appear in any string
         for c in UID_COLS:
             s = pd.to_numeric(self._col(df, c), errors="coerce").astype("string").fillna("na")
-            key = s if key is None else key + "|" + s
+            key = s if key is None else key + SEP + s
         card1_ok = pd.to_numeric(self._col(df, "card1"), errors="coerce").notna()
         uid1 = _to_object(key.where(card1_ok))
 
@@ -189,7 +194,7 @@ class FeatureBuilder:
             self.cat_levels_[c] = [v for v in levels if v != OTHER_LEVEL]
 
         for c in FREQ_COLS:
-            raw = self._text(df, c) if c in CATEGORICAL_RAW else self._col(df, c)
+            raw = self._text(df, c) if c in CATEGORICAL_RAW else self._col(df, c).astype("float64")
             self.freq_counts_[c] = raw.value_counts()
 
         amt = pd.to_numeric(self._col(df, "TransactionAmt"), errors="coerce")
@@ -198,7 +203,7 @@ class FeatureBuilder:
             self.uid_stats_[name] = (g.size(), g.sum())
 
         self.is_fitted_ = True
-        self.feature_names_ = list(self._build(df.iloc[:5], loo=False).columns)
+        self.feature_names_ = list(self._build(df.head(0), loo=False).columns)
         self.categorical_features_ = [c for c in CATEGORICAL_ALL if c in self.feature_names_]
         self.compact_names_ = [c for c in COMPACT_FEATURES if c in self.feature_names_]
         return self
@@ -242,26 +247,29 @@ class FeatureBuilder:
         sub = 1.0 if loo else 0.0
         n = max(self.n_train_ - sub, 1.0)
         for c in FREQ_COLS:
-            raw = self._text(df, c) if c in CATEGORICAL_RAW else self._col(df, c)
+            raw = self._text(df, c) if c in CATEGORICAL_RAW else self._col(df, c).astype("float64")
             cnt = raw.map(self.freq_counts_[c]).astype("float64").to_numpy()
-            cnt = np.clip(np.nan_to_num(cnt, nan=0.0) - sub, 0.0, None)      # unseen value -> 0
-            cnt = np.where(raw.notna().to_numpy(), cnt, np.nan)             # missing value -> NaN
-            feats[f"{c}_freq"] = pd.Series(cnt / n, index=idx).astype("float32")
+            cnt = np.clip(np.nan_to_num(cnt, nan=0.0) - sub, 0.0, None)   # unseen -> 0
+            cnt = np.where(raw.notna().to_numpy(), cnt, np.nan)           # missing -> NaN
+            feats[f"{c}_freq"] = pd.Series(cnt, index=idx).astype("float32")
 
-        # client (UID) aggregates
-        amt64 = amt
+        # ---- client (UID) aggregates: leave-one-out on training rows ----
         for name, key in self._uid_keys(df).items():
-            cnt_map, sum_map = self.uid_stats_[name]
-            cnt = key.map(cnt_map).astype("float64")
-            ssum = key.map(sum_map).astype("float64")
+            cnt_s, sum_s = self.uid_stats_[name]
+            k = key.where(key.notna())
+            # Calculate the count and sum for each unique key
+            cnt   = np.nan_to_num(k.map(cnt_s).astype("float64").to_numpy(), nan=0.0)
+            total = np.nan_to_num(k.map(sum_s).astype("float64").to_numpy(), nan=0.0)
             if loo:
-                cnt = cnt - 1.0
-                ssum = ssum - amt64
-            cnt = cnt.where(key.isna(), cnt.fillna(0.0))              # unseen client -> 0 other transactions
-            mean = (ssum / cnt.where(cnt > 0)).where(key.notna())
-            feats[f"{name}_cnt"] = cnt.astype("float32")
-            feats[f"{name}_amt_mean"] = mean.astype("float32")
-            feats[f"{name}_amt_ratio"] = (amt64 / mean.where(mean > 0)).astype("float32")
+                cnt   = np.clip(cnt   - 1.0,                        0.0, None)
+                total = np.clip(total - amt.fillna(0.0).to_numpy(), 0.0, None)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                mean  = np.where(cnt > 0, total / cnt, np.nan)
+                ratio = np.where(mean > 0, amt.to_numpy() / mean, np.nan)
+            has = k.notna().to_numpy()
+            feats[f"{name}_cnt"]       = pd.Series(np.where(has, cnt,   np.nan), index=idx).astype("float32")
+            feats[f"{name}_amt_mean"]  = pd.Series(np.where(has, mean,  np.nan), index=idx).astype("float32")
+            feats[f"{name}_amt_ratio"] = pd.Series(np.where(has, ratio, np.nan), index=idx).astype("float32")
 
         # categorical features with fixed category lists
         derived = self._derived_text(df)
