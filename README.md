@@ -656,6 +656,8 @@ I would rather be upfront about what this project is *not*:
 [![LinkedIn](https://img.shields.io/badge/LinkedIn-Anami_James_A-0A66C2?style=flat&logo=linkedin)](https://www.linkedin.com/in/anami-james-a-9bb092333/)
 
 **Data:** [IEEE-CIS Fraud Detection](https://www.kaggle.com/c/ieee-fraud-detection), Kaggle / Vesta Corporation. Please follow the competition's terms for data use.
+## License
+Code is released under the [MIT License](LICENSE).
 
 <div align="center">
 
